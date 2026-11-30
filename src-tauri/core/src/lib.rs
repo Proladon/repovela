@@ -13,7 +13,9 @@ mod operations;
 mod stash;
 mod trust;
 pub use change_requests::{read_change_requests, ChangeRequestPage, Forge, RequestState};
-pub use operations::{auto_fetch, git_operation, GitOperation, GitRequest};
+pub use operations::{
+    auto_fetch, git_operation, read_remote_tags, GitOperation, GitRequest, RemoteTag,
+};
 pub use stash::StashEntry;
 pub use trust::{open_project_for_ui, trust_project, ProjectOpenError};
 

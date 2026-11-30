@@ -6,6 +6,10 @@ export interface Remote {
   name: string;
   url: string;
 }
+export interface RemoteTag {
+  name: string;
+  oid: string;
+}
 
 export type Forge = 'github' | 'gitlab';
 export type RequestState = 'open' | 'merged' | 'closed' | 'all';
@@ -92,6 +96,9 @@ export type GitOperation =
   | 'pull'
   | 'push'
   | 'addTag'
+  | 'deleteTag'
+  | 'pushTag'
+  | 'deleteRemoteTag'
   | 'checkout'
   | 'cherryPick'
   | 'revert'
@@ -105,7 +112,16 @@ export type GitOperation =
   | 'stashPop'
   | 'stashDrop';
 export type CommitOperation =
-  'addTag' | 'createBranch' | 'cherryPick' | 'revert' | 'merge' | 'rebase' | 'reset';
+  | 'addTag'
+  | 'deleteTag'
+  | 'pushTag'
+  | 'deleteRemoteTag'
+  | 'createBranch'
+  | 'cherryPick'
+  | 'revert'
+  | 'merge'
+  | 'rebase'
+  | 'reset';
 export interface GitRequest {
   operation: GitOperation;
   files?: string[];
@@ -114,6 +130,8 @@ export interface GitRequest {
   remoteBranch?: string;
   oid?: string;
   tag?: string;
+  remote?: string;
+  expectedRemoteOid?: string;
   mode?: string;
   checkout?: boolean;
   mainline?: number;

@@ -9,6 +9,7 @@ import {
   ArrowRight,
   ArrowUp,
   ArrowLeftRight,
+  CloudUpload,
   Archive,
   CloudDownload,
   Copy,
@@ -1173,19 +1174,51 @@ async function copyCommitText(value: string) {
   }
 }
 function openCommitMenu(event: MouseEvent, oid: string) {
-  const commit = snapshot.value?.rows.find((row) => row.commit?.oid === oid)?.commit;
-  if (!commit) return;
+  const row = snapshot.value?.rows.find((row) => row.commit?.oid === oid);
+  const commit = row?.commit;
+  if (!row || !commit) return;
   const disabled =
     !native ||
     operating.value ||
     loading.value ||
     (snapshot.value?.operationState ?? 'clean') !== 'clean';
   const detached = !currentBranch.value;
+  const hasRemote = !!snapshot.value?.remotes?.length;
   const remotes =
     snapshot.value?.branches.filter((branch) => branch.isRemote && branch.oid === oid) ?? [];
   const detachedReason = detached ? '目前為 Detached HEAD，請先切換至本機分支。' : undefined;
   contextMenu.open(event, [
     { label: '新增 Tag…', icon: TagIcon, disabled, run: () => openCommitAction('addTag', commit) },
+    ...(row.tags.length
+      ? [
+          {
+            label: '刪除本機 Tag…',
+            icon: Trash2,
+            disabled,
+            run: () => openCommitAction('deleteTag', commit),
+          },
+        ]
+      : []),
+    ...(row.tags.length && hasRemote
+      ? [
+          {
+            label: '推送 Tag…',
+            icon: CloudUpload,
+            disabled,
+            run: () => openCommitAction('pushTag', commit),
+          },
+        ]
+      : []),
+    ...(hasRemote
+      ? [
+          {
+            label: '刪除遠端 Tag…',
+            icon: Trash2,
+            disabled,
+            run: () => openCommitAction('deleteRemoteTag', commit),
+          },
+        ]
+      : []),
     {
       label: '建立分支…',
       icon: GitBranchPlus,

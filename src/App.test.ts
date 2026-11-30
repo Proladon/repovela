@@ -12,6 +12,7 @@ vi.mock('./WindowTitlebar.vue', () => ({ default: { render: () => null } }));
 
 const mocked = vi.hoisted(() => ({
   operate: vi.fn(),
+  remoteTags: vi.fn(),
   confirm: vi.fn(),
   autoFetch: vi.fn(),
   repository: vi.fn(),
@@ -39,6 +40,7 @@ vi.mock('./api', () => ({
   openProjectFolder: mocked.folder,
   api: {
     operate: mocked.operate,
+    remoteTags: mocked.remoteTags,
     autoFetch: mocked.autoFetch,
     repository: mocked.repository,
     commit: mocked.commit,
@@ -142,6 +144,7 @@ beforeEach(() => {
     defaultBranch: 'main',
   });
   mocked.operate.mockResolvedValue('ok');
+  mocked.remoteTags.mockResolvedValue([]);
   mocked.autoFetch.mockResolvedValue(undefined);
   mocked.repository.mockImplementation(async (path: string) => snapshot(path));
   mocked.commit.mockImplementation(async (_path: string, oid: string) => detail(oid));
@@ -1729,6 +1732,110 @@ describe('桌面分頁與瀏覽互動', () => {
     await fireEvent.contextMenu(document.getElementById(`commit-${commits[0].oid}`)!);
     await fireEvent.click(screen.getByRole('menuitem', { name: label }));
     expect((screen.getByLabelText(field) as HTMLInputElement).value).toBe('');
+  });
+
+  it('從 commit 右鍵選單刪除指定的本機 Tag 並更新列表', async () => {
+    saveProjects();
+    const tags = ['v1.0.0', 'release/中文'];
+    mocked.repository.mockImplementation(async (path: string) => {
+      const data = snapshot(path);
+      data.rows[0].tags = [...tags];
+      return data;
+    });
+    mocked.operate.mockImplementationOnce(async () => {
+      tags.pop();
+      return 'ok';
+    });
+    render(App);
+    await screen.findByRole('heading', { name: '初始版本' });
+
+    await fireEvent.contextMenu(document.getElementById(`commit-${commits[1].oid}`)!);
+    expect(screen.getByRole('menuitem', { name: '新增 Tag…' })).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: '刪除本機 Tag…' })).toBeNull();
+
+    await fireEvent.contextMenu(document.getElementById(`commit-${commits[0].oid}`)!);
+    await fireEvent.click(screen.getByRole('menuitem', { name: '刪除本機 Tag…' }));
+    const dialog = screen.getByRole('dialog', { name: '刪除本機 Tag' });
+    const submit = within(dialog).getByRole<HTMLButtonElement>('button', {
+      name: '執行 刪除本機 Tag',
+    });
+    expect(submit.disabled).toBe(true);
+    await fireEvent.update(within(dialog).getByLabelText('要刪除的 Tag'), 'release/中文');
+    await fireEvent.click(submit);
+
+    await waitFor(() => {
+      expect(mocked.operate).toHaveBeenCalledWith('/a', {
+        operation: 'deleteTag',
+        tag: 'release/中文',
+        oid: commits[0].oid,
+        expectedHead: commits[0].oid,
+        expectedBranch: 'refs/heads/main',
+      });
+      expect(screen.queryByRole('dialog', { name: '刪除本機 Tag' })).toBeNull();
+      expect(screen.queryByText('release/中文')).toBeNull();
+      expect(screen.getByText('v1.0.0')).toBeTruthy();
+    });
+  });
+
+  it('推送 Tag 時選擇遠端，並送出單一 Tag', async () => {
+    saveProjects();
+    mocked.repository.mockImplementation(async (path: string) => {
+      const data = snapshot(path);
+      data.remotes = ['origin', 'upstream'].map((name) => ({
+        name,
+        url: `https://example.com/${name}.git`,
+      }));
+      data.rows[0].tags = ['v1.0.0'];
+      return data;
+    });
+    render(App);
+    await screen.findByRole('heading', { name: '初始版本' });
+    await fireEvent.contextMenu(document.getElementById(`commit-${commits[0].oid}`)!);
+    await fireEvent.click(screen.getByRole('menuitem', { name: '推送 Tag…' }));
+    const dialog = screen.getByRole('dialog', { name: '推送 Tag' });
+    const submit = within(dialog).getByRole<HTMLButtonElement>('button', { name: '執行 推送 Tag' });
+    expect(submit.disabled).toBe(true);
+    await fireEvent.update(within(dialog).getByLabelText('遠端儲存庫'), 'upstream');
+    await fireEvent.click(submit);
+    expect(mocked.operate).toHaveBeenCalledWith(
+      '/a',
+      expect.objectContaining({
+        operation: 'pushTag',
+        remote: 'upstream',
+        tag: 'v1.0.0',
+        oid: commits[0].oid,
+      }),
+    );
+  });
+
+  it('從實際遠端清單選擇並刪除只有遠端存在的 Tag', async () => {
+    saveProjects();
+    mocked.repository.mockImplementation(async (path: string) => ({
+      ...snapshot(path),
+      remotes: [{ name: 'origin', url: 'https://example.com/a.git' }],
+    }));
+    const tag = { name: 'release/中文版', oid: 'c'.repeat(40) };
+    mocked.remoteTags.mockResolvedValueOnce([tag]);
+    render(App);
+    await screen.findByRole('heading', { name: '初始版本' });
+    await fireEvent.contextMenu(document.getElementById(`commit-${commits[1].oid}`)!);
+    expect(screen.queryByRole('menuitem', { name: '刪除本機 Tag…' })).toBeNull();
+    await fireEvent.click(screen.getByRole('menuitem', { name: '刪除遠端 Tag…' }));
+    const dialog = screen.getByRole('dialog', { name: '刪除遠端 Tag' });
+    await within(dialog).findByRole('option', { name: tag.name });
+    expect(mocked.remoteTags).toHaveBeenCalledWith('/a', 'origin', commits[1].oid);
+    expect(mocked.operate).not.toHaveBeenCalled();
+    await fireEvent.click(within(dialog).getByRole('button', { name: '執行 刪除遠端 Tag' }));
+    expect(mocked.operate).toHaveBeenCalledWith(
+      '/a',
+      expect.objectContaining({
+        operation: 'deleteRemoteTag',
+        remote: 'origin',
+        tag: tag.name,
+        oid: commits[1].oid,
+        expectedRemoteOid: tag.oid,
+      }),
+    );
   });
 
   it('遠端分支已有落後的同名本機分支時直接送出同步與 Checkout', async () => {

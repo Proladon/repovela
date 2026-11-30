@@ -14,6 +14,7 @@ import type {
   PatchSource,
   GitRequest,
   Project,
+  RemoteTag,
   Snapshot,
 } from './types';
 
@@ -148,6 +149,8 @@ export const api = {
     if (!native) return Promise.reject(new Error('Git 操作請使用桌面版。'));
     return call<string>('git_operation', { path, request });
   },
+  remoteTags: (path: string, remote: string, oid: string) =>
+    call<RemoteTag[]>('read_remote_tags', { path, remote, oid }),
   openProject: (path: string) => call<Project>('open_project', { path }),
   autoFetch: (path: string) => call<void>('auto_fetch', { path }),
   repository: (path: string, includeRemotes: boolean, limit: number) =>

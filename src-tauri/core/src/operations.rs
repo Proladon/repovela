@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use git2::{BranchType, Repository, RepositoryState};
-use serde::Deserialize;
-use std::collections::BTreeSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
@@ -70,6 +70,9 @@ pub enum GitOperation {
     Pull,
     Push,
     AddTag,
+    DeleteTag,
+    PushTag,
+    DeleteRemoteTag,
     Checkout,
     CherryPick,
     Revert,
@@ -95,6 +98,8 @@ pub struct GitRequest {
     pub remote_branch: Option<String>,
     pub oid: Option<String>,
     pub tag: Option<String>,
+    pub remote: Option<String>,
+    pub expected_remote_oid: Option<String>,
     pub mode: Option<String>,
     pub checkout: Option<bool>,
     pub mainline: Option<u32>,
@@ -109,6 +114,11 @@ pub struct GitRequest {
 }
 
 fn run(repo: &Repository, args: &[String]) -> Result<String> {
+    let (stdout, stderr) = run_git(repo, args)?;
+    Ok(format!("{stdout}{stderr}").trim().to_owned())
+}
+
+fn run_git(repo: &Repository, args: &[String]) -> Result<(String, String)> {
     let _timer = crate::perf::Span::new(match args.first().map(String::as_str) {
         Some("switch") => "operation.git_switch",
         Some("merge") => "operation.git_merge",
@@ -138,15 +148,12 @@ fn run(repo: &Repository, args: &[String]) -> Result<String> {
     let output = command
         .output()
         .context("無法啟動 Git，請先安裝 Git 並加入 PATH。")?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        bail!("Git 操作失敗：{}", text.trim());
+        bail!("Git 操作失敗：{}", format!("{stdout}{stderr}").trim());
     }
-    Ok(text.trim().to_owned())
+    Ok((stdout.into_owned(), stderr.into_owned()))
 }
 
 fn branch_name(request: &GitRequest) -> Result<&str> {
@@ -207,6 +214,74 @@ fn target_commit(repo: &Repository, request: &GitRequest) -> Result<git2::Oid> {
     repo.find_commit(oid)
         .context("找不到目標 commit，請重新整理。")?;
     Ok(oid)
+}
+
+#[derive(Serialize)]
+pub struct RemoteTag {
+    pub name: String,
+    pub oid: String,
+}
+
+fn tag_push_url(repo: &Repository, remote: &str) -> Result<String> {
+    repo.find_remote(remote)
+        .context("找不到此遠端，請重新整理。")?;
+    let (stdout, _) = run_git(
+        repo,
+        &["remote", "get-url", "--push", "--all", "--", remote].map(str::to_owned),
+    )?;
+    let mut urls = stdout.lines();
+    let url = urls
+        .next()
+        .filter(|url| !url.is_empty())
+        .context("遠端沒有推送網址。")?;
+    if urls.next().is_some() {
+        bail!("此遠端設定了多個推送網址，請選擇只有一個推送網址的遠端。");
+    }
+    Ok(url.to_owned())
+}
+
+fn remote_tags_at_commit(
+    repo: &Repository,
+    url: &str,
+    commit: git2::Oid,
+    reference: Option<&str>,
+) -> Result<Vec<RemoteTag>> {
+    let mut args = ["ls-remote", "--tags", "--", url]
+        .map(str::to_owned)
+        .to_vec();
+    if let Some(reference) = reference {
+        args.extend([reference.to_owned(), format!("{reference}^{{}}")]);
+    }
+    let (stdout, _) = run_git(repo, &args)?;
+    let mut refs = BTreeMap::new();
+    for (oid, reference) in stdout.lines().filter_map(|line| line.split_once('\t')) {
+        if let (Ok(oid), Some(name)) = (
+            git2::Oid::from_str(oid),
+            reference.strip_prefix("refs/tags/"),
+        ) {
+            refs.insert(name, oid);
+        }
+    }
+    Ok(refs
+        .iter()
+        .filter(|(name, oid)| {
+            !name.ends_with("^{}")
+                && refs.get(format!("{name}^{{}}").as_str()).unwrap_or(oid) == &commit
+        })
+        .map(|(name, oid)| RemoteTag {
+            name: (*name).to_owned(),
+            oid: oid.to_string(),
+        })
+        .collect())
+}
+
+pub fn read_remote_tags(path: &str, remote: &str, oid: &str) -> Result<Vec<RemoteTag>> {
+    let repo = Repository::open(path).context("無法開啟 Git 儲存庫。")?;
+    let commit = git2::Oid::from_str(oid).context("Commit hash 無效。")?;
+    repo.find_commit(commit)
+        .context("找不到目標 commit，請重新整理。")?;
+    let url = tag_push_url(&repo, remote)?;
+    remote_tags_at_commit(&repo, &url, commit, None)
 }
 
 pub fn git_operation(path: &str, request: GitRequest) -> Result<String> {
@@ -533,14 +608,85 @@ pub fn git_operation(path: &str, request: GitRequest) -> Result<String> {
                 args.push(format!("{oid}:refs/heads/{name}"));
             }
         }
-        GitOperation::AddTag => {
+        GitOperation::AddTag
+        | GitOperation::DeleteTag
+        | GitOperation::PushTag
+        | GitOperation::DeleteRemoteTag => {
             require_clean_state(&repo)?;
             let oid = target_commit(&repo, &request)?;
             let name = request.tag.as_deref().unwrap_or("");
-            if name.starts_with('-')
-                || !git2::Reference::is_valid_name(&format!("refs/tags/{name}"))
+            let reference_name = format!("refs/tags/{name}");
+            if !git2::Reference::is_valid_name(&reference_name)
+                || (matches!(request.operation, GitOperation::AddTag) && name.starts_with('-'))
             {
                 bail!("請輸入有效的 Tag 名稱。");
+            }
+            if matches!(request.operation, GitOperation::DeleteRemoteTag) {
+                let remote = request.remote.as_deref().context("請選擇遠端儲存庫。")?;
+                let expected = request
+                    .expected_remote_oid
+                    .as_deref()
+                    .context("請重新查詢遠端 Tag。")?;
+                let url = tag_push_url(&repo, remote)?;
+                let tags = remote_tags_at_commit(&repo, &url, oid, Some(&reference_name))?;
+                if !tags
+                    .iter()
+                    .any(|tag| tag.name == name && tag.oid == expected)
+                {
+                    bail!("遠端 Tag 已變更，請重新選擇。");
+                }
+                return run(
+                    &repo,
+                    &[
+                        "push".into(),
+                        "--no-follow-tags".into(),
+                        "--recurse-submodules=no".into(),
+                        format!("--force-with-lease={reference_name}:{expected}"),
+                        "--".into(),
+                        url,
+                        format!(":{reference_name}"),
+                    ],
+                );
+            }
+            if matches!(
+                request.operation,
+                GitOperation::DeleteTag | GitOperation::PushTag
+            ) {
+                let reference = repo
+                    .find_reference(&reference_name)
+                    .context("找不到此本機 Tag，請重新整理。")?;
+                let target = reference.target().context("Tag 不是直接參照，無法刪除。")?;
+                if !reference
+                    .peel_to_commit()
+                    .is_ok_and(|commit| commit.id() == oid)
+                {
+                    bail!("Tag 指向的 commit 已變更，請重新整理。");
+                }
+                if matches!(request.operation, GitOperation::PushTag) {
+                    let remote = request.remote.as_deref().context("請選擇遠端儲存庫。")?;
+                    let url = tag_push_url(&repo, remote)?;
+                    return run(
+                        &repo,
+                        &[
+                            "push".into(),
+                            "--no-follow-tags".into(),
+                            "--recurse-submodules=no".into(),
+                            "--".into(),
+                            url,
+                            format!("{target}:{reference_name}"),
+                        ],
+                    );
+                }
+                return run(
+                    &repo,
+                    &[
+                        "update-ref".into(),
+                        "--no-deref".into(),
+                        "-d".into(),
+                        reference_name,
+                        target.to_string(),
+                    ],
+                );
             }
             args.extend(["tag", "--no-sign"].map(str::to_owned));
             if let Some(message) = request.message.as_deref().filter(|m| !m.trim().is_empty()) {

@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
-import { Check, X } from 'lucide-vue-next';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { Check, CloudUpload, Trash2, X } from 'lucide-vue-next';
+import { api } from './api';
 import MarkdownContent from './MarkdownContent.vue';
 import MarkdownPreview from './MarkdownPreview.vue';
-import type { Commit, CommitOperation, GitRequest, Snapshot } from './types';
+import type { Commit, CommitOperation, GitRequest, RemoteTag, Snapshot } from './types';
 
 const props = defineProps<{
   operation: CommitOperation;
@@ -18,6 +19,48 @@ const emit = defineEmits<{ close: [] }>();
 const modal = ref<HTMLElement | null>(null);
 const name = ref('');
 const annotation = ref('');
+const deletingRemote = props.operation === 'deleteRemoteTag';
+const needsRemote = deletingRemote || props.operation === 'pushTag';
+const needsTag = needsRemote || props.operation === 'deleteTag';
+const localTags =
+  needsTag && !deletingRemote
+    ? (props.snapshot.rows.find((row) => row.commit?.oid === props.commit.oid)?.tags ?? [])
+    : [];
+const remotes = props.snapshot.remotes ?? [];
+const selectedRemote = ref(needsRemote && remotes.length === 1 ? remotes[0].name : '');
+const remoteTags = ref<RemoteTag[]>([]);
+const remoteTagLoading = ref(false);
+const remoteTagError = ref('');
+const refreshRemoteTags = ref(0);
+const tags = computed(() => (deletingRemote ? remoteTags.value.map((tag) => tag.name) : localTags));
+const selectedTag = ref(localTags.length === 1 ? localTags[0] : '');
+if (deletingRemote) {
+  watch(
+    [selectedRemote, refreshRemoteTags],
+    async ([remote], _, onCleanup) => {
+      let current = true;
+      onCleanup(() => {
+        current = false;
+      });
+      selectedTag.value = '';
+      remoteTags.value = [];
+      remoteTagError.value = '';
+      remoteTagLoading.value = !!remote;
+      if (!remote) return;
+      try {
+        const result = await api.remoteTags(props.snapshot.project.path, remote, props.commit.oid);
+        if (!current) return;
+        remoteTags.value = result;
+        if (result.length === 1) selectedTag.value = result[0].name;
+      } catch (error) {
+        if (current) remoteTagError.value = String(error);
+      } finally {
+        if (current) remoteTagLoading.value = false;
+      }
+    },
+    { immediate: true },
+  );
+}
 const checkout = ref(false);
 const currentBranchLabel = computed(() =>
   props.expectedBranch === 'HEAD'
@@ -33,6 +76,9 @@ const mainline = ref(1);
 const mode = ref(props.operation === 'reset' ? 'soft' : 'auto');
 const titles: Record<CommitOperation, string> = {
   addTag: '新增 Tag',
+  deleteTag: '刪除本機 Tag',
+  pushTag: '推送 Tag',
+  deleteRemoteTag: '刪除遠端 Tag',
   createBranch: '建立分支',
   cherryPick: 'Cherry-pick',
   revert: 'Revert',
@@ -44,7 +90,13 @@ const title = computed(() => titles[props.operation]);
 const description = computed(() => {
   switch (props.operation) {
     case 'addTag':
-      return '在此 commit 新增 Tag；填寫註解會建立附註標籤。';
+      return '註解留空會建立輕量 Tag，填寫註解會建立附註 Tag。';
+    case 'deleteTag':
+      return '只會刪除本機的 Tag。';
+    case 'pushTag':
+      return '只會推送所選的本機 Tag。同名 Tag 已在遠端指向其他物件時，推送會失敗。';
+    case 'deleteRemoteTag':
+      return '只會刪除所選遠端儲存庫上的 Tag。';
     case 'createBranch':
       return '從此 commit 建立本機分支。';
     case 'cherryPick':
@@ -67,7 +119,13 @@ const needsName = computed(() => ['addTag', 'createBranch'].includes(props.opera
 const needsMainline = computed(
   () => ['cherryPick', 'revert'].includes(props.operation) && props.commit.parents.length > 1,
 );
-const available = computed(() => !props.busy && (!needsName.value || !!name.value.trim()));
+const available = computed(
+  () =>
+    !props.busy &&
+    (!needsName.value || !!name.value.trim()) &&
+    (!needsRemote || (!!selectedRemote.value && !remoteTagLoading.value)) &&
+    (!needsTag || tags.value.includes(selectedTag.value)),
+);
 function close() {
   if (!props.busy) emit('close');
 }
@@ -105,6 +163,11 @@ async function submit() {
     request.tag = name.value.trim();
     request.message = annotation.value.trim();
   }
+  if (needsTag) request.tag = selectedTag.value;
+  if (needsRemote) request.remote = selectedRemote.value;
+  if (deletingRemote) {
+    request.expectedRemoteOid = remoteTags.value.find((tag) => tag.name === selectedTag.value)?.oid;
+  }
   if (props.operation === 'createBranch') {
     request.branch = name.value.trim();
     request.checkout = checkout.value;
@@ -112,6 +175,7 @@ async function submit() {
   if (needsMainline.value) request.mainline = mainline.value;
   if (props.operation === 'reset' || props.operation === 'merge') request.mode = mode.value;
   if (await props.operate(request)) emit('close');
+  else if (deletingRemote) refreshRemoteTags.value++;
 }
 let previousFocus: HTMLElement | null = null;
 onMounted(async () => {
@@ -169,6 +233,38 @@ onUnmounted(() => {
           ><textarea id="tag-annotation" v-model="annotation" rows="3" :disabled="busy" />
           <MarkdownPreview :content="annotation" />
         </template>
+        <template v-if="needsRemote">
+          <label for="tag-remote">遠端儲存庫</label>
+          <select id="tag-remote" v-model="selectedRemote" :disabled="busy" required>
+            <option value="" disabled>請選擇遠端</option>
+            <option v-for="remote in remotes" :key="remote.name" :value="remote.name">
+              {{ remote.name }}
+            </option>
+          </select>
+        </template>
+        <template v-if="needsTag && (!deletingRemote || tags.length)">
+          <label for="action-tag">{{
+            operation === 'pushTag' ? '要推送的 Tag' : '要刪除的 Tag'
+          }}</label>
+          <select id="action-tag" v-model="selectedTag" :disabled="busy" required>
+            <option value="" disabled>請選擇 Tag</option>
+            <option v-for="tag in tags" :key="tag" :value="tag">{{ tag }}</option>
+          </select>
+        </template>
+        <p v-if="remoteTagLoading" class="subtle" role="status">正在查詢遠端 Tag…</p>
+        <template v-else-if="remoteTagError">
+          <p role="alert">{{ remoteTagError }}</p>
+          <button class="soft-button" type="button" :disabled="busy" @click="refreshRemoteTags++">
+            重新查詢
+          </button>
+        </template>
+        <p
+          v-else-if="deletingRemote && selectedRemote && !tags.length"
+          class="subtle"
+          role="status"
+        >
+          此遠端沒有指向這筆 commit 的 Tag。
+        </p>
         <label v-if="operation === 'createBranch'" class="action-checkbox"
           ><input v-model="checkout" type="checkbox" :disabled="busy" />建立後切換至此分支</label
         >
@@ -205,7 +301,9 @@ onUnmounted(() => {
             :title="`執行 ${title}`"
             :aria-label="`執行 ${title}`"
           >
-            <Check :size="18" />
+            <Trash2 v-if="operation === 'deleteTag' || deletingRemote" :size="18" />
+            <CloudUpload v-else-if="operation === 'pushTag'" :size="18" />
+            <Check v-else :size="18" />
           </button>
         </div>
       </form>

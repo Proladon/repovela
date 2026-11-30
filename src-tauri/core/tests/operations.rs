@@ -1,5 +1,5 @@
 use git2::Repository;
-use repovela_core::{git_operation, read_repository, GitRequest};
+use repovela_core::{git_operation, read_remote_tags, read_repository, GitRequest};
 use serde_json::json;
 use std::path::Path;
 
@@ -568,6 +568,130 @@ fn tags_branches_and_checkout_use_selected_commit_and_validate_stale_requests() 
         json!({"operation": "addTag", "tag": "no", "oid": "HEAD"})
     )
     .is_err());
+}
+
+#[test]
+fn delete_tag_removes_only_the_selected_ref_and_rejects_a_moved_tag() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = setup(dir.path());
+    let base = write_save(dir.path(), "file.txt", "base\n", "base");
+    let latest = write_save(dir.path(), "file.txt", "latest\n", "latest");
+    let target = repo.find_object(base, None).unwrap();
+    repo.tag_lightweight("v1", &target, false).unwrap();
+    repo.tag(
+        "release/中文",
+        &target,
+        &repo.signature().unwrap(),
+        "註解",
+        false,
+    )
+    .unwrap();
+    let delete = |tag: &str| {
+        run(
+            dir.path(),
+            json!({"operation": "deleteTag", "tag": tag, "oid": base.to_string()}),
+        )
+    };
+
+    delete("release/中文").unwrap();
+    assert_eq!(
+        repo.refname_to_id("refs/tags/release/中文")
+            .unwrap_err()
+            .code(),
+        git2::ErrorCode::NotFound
+    );
+    assert_eq!(repo.refname_to_id("refs/tags/v1").unwrap(), base);
+
+    repo.reference("refs/tags/v1", latest, true, "move tag")
+        .unwrap();
+    assert!(delete("v1").unwrap_err().to_string().contains("已變更"));
+    assert_eq!(repo.refname_to_id("refs/tags/v1").unwrap(), latest);
+
+    repo.reference("refs/tags/v1", base, true, "restore tag")
+        .unwrap();
+    delete("v1").unwrap();
+    let snapshot = read_repository(dir.path().to_str().unwrap(), true, 500).unwrap();
+    assert!(snapshot.rows.iter().all(|row| row.tags.is_empty()));
+    assert_eq!(head(dir.path()), latest);
+}
+
+#[test]
+fn tag_push_and_remote_delete_use_only_the_selected_tag_on_the_push_remote() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = setup(dir.path());
+    let fetch_dir = tempfile::tempdir().unwrap();
+    let fetch_repo = Repository::init_bare(fetch_dir.path()).unwrap();
+    let push_dir = tempfile::tempdir().unwrap();
+    let push_repo = Repository::init_bare(push_dir.path()).unwrap();
+    repo.remote("origin", fetch_dir.path().to_str().unwrap())
+        .unwrap();
+    let mut config = repo.config().unwrap();
+    config
+        .set_str("remote.origin.pushurl", push_dir.path().to_str().unwrap())
+        .unwrap();
+    config.set_bool("push.followTags", true).unwrap();
+
+    let base = write_save(dir.path(), "file.txt", "base\n", "base");
+    let target = repo.find_object(base, None).unwrap();
+    repo.tag_lightweight("v1", &target, false).unwrap();
+    let name = "release/中文";
+    let reference = "refs/tags/release/中文";
+    let annotated = repo
+        .tag(name, &target, &repo.signature().unwrap(), "註解", false)
+        .unwrap();
+    let push = |tag: &str| {
+        run(
+            dir.path(),
+            json!({"operation": "pushTag", "tag": tag, "remote": "origin", "oid": base.to_string()}),
+        )
+    };
+    let list =
+        || read_remote_tags(dir.path().to_str().unwrap(), "origin", &base.to_string()).unwrap();
+    let delete = |expected: git2::Oid| {
+        run(
+            dir.path(),
+            json!({"operation": "deleteRemoteTag", "tag": name, "remote": "origin", "oid": base.to_string(), "expectedRemoteOid": expected.to_string()}),
+        )
+    };
+
+    push("v1").unwrap();
+    assert_eq!(push_repo.refname_to_id("refs/tags/v1").unwrap(), base);
+    assert!(push_repo.head().is_err());
+    assert!(push_repo.refname_to_id(reference).is_err());
+    assert!(fetch_repo.refname_to_id("refs/tags/v1").is_err());
+
+    push(name).unwrap();
+    let tags = list();
+    assert_eq!(tags.len(), 2);
+    assert_eq!(tags[0].name, name);
+    assert_eq!(tags[0].oid, annotated.to_string());
+    assert_eq!(push_repo.refname_to_id(reference).unwrap(), annotated);
+
+    push_repo
+        .reference(reference, base, true, "replace tag object")
+        .unwrap();
+    assert!(push(name).is_err());
+    assert!(delete(annotated)
+        .unwrap_err()
+        .to_string()
+        .contains("已變更"));
+    assert_eq!(push_repo.refname_to_id(reference).unwrap(), base);
+    push_repo
+        .reference(reference, annotated, true, "restore tag object")
+        .unwrap();
+    delete(annotated).unwrap();
+    assert!(push_repo.refname_to_id(reference).is_err());
+    assert_eq!(repo.refname_to_id(reference).unwrap(), annotated);
+
+    run(
+        dir.path(),
+        json!({"operation": "deleteTag", "tag": "v1", "oid": base.to_string()}),
+    )
+    .unwrap();
+    let tags = list();
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0].name, "v1");
+    assert!(repo.refname_to_id("refs/tags/v1").is_err());
 }
 
 #[test]
