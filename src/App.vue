@@ -54,6 +54,7 @@ import ContextMenu from './ContextMenu.vue';
 import CommitActionDialog from './CommitActionDialog.vue';
 import SyncBranchDialog from './SyncBranchDialog.vue';
 import DeleteBranchDialog from './DeleteBranchDialog.vue';
+import SyncAllDialog from './SyncAllDialog.vue';
 import StashDialog from './StashDialog.vue';
 import ChangeRequestsPage from './ChangeRequestsPage.vue';
 import TrustProjectDialog from './TrustProjectDialog.vue';
@@ -75,6 +76,7 @@ import type {
   CommitOperation,
   GitRequest,
   OwnershipIssue,
+  ProjectSyncResult,
   Row,
   Snapshot,
 } from './types';
@@ -668,6 +670,48 @@ function reloadRepository() {
   refresh.value++;
   loadRepository(true);
 }
+const syncAll = ref({ running: false, done: 0, total: 0 });
+const syncResults = shallowRef<ProjectSyncResult[] | null>(null);
+async function syncAllProjects() {
+  if (!native || syncAll.value.running) return;
+  const projects = [...session.value.projects];
+  if (!projects.length) return;
+  syncAll.value = { running: true, done: 0, total: projects.length };
+  const results: ProjectSyncResult[] = [];
+  try {
+    // Sequential: the backend serializes Git writes anyway.
+    for (const item of projects) {
+      try {
+        const outcome = await api.syncProject(item.path);
+        results.push({ path: item.path, name: item.name, ...outcome });
+      } catch (error) {
+        results.push({
+          path: item.path,
+          name: item.name,
+          status: 'failed',
+          message: String(error),
+        });
+      }
+      syncAll.value = { ...syncAll.value, done: results.length };
+    }
+  } finally {
+    syncAll.value = { running: false, done: 0, total: 0 };
+  }
+  if (disposed) return;
+  // Fetch moves remote refs even without a fast-forward, so reload every touched project.
+  const touched = new Set(results.filter((r) => r.status !== 'skipped').map((r) => r.path));
+  const stale = new Map(resources.value);
+  for (const [path, cached] of stale) {
+    if (touched.has(path) && path !== tab.value?.path) stale.set(path, { ...cached, key: '' });
+  }
+  resources.value = stale;
+  const currentTab = tab.value;
+  if (currentTab && touched.has(currentTab.path) && !operating.value) {
+    refresh.value++;
+    loadRepository(true, currentTab, true);
+  }
+  syncResults.value = results;
+}
 async function operate(request: GitRequest): Promise<boolean> {
   const currentTab = tab.value;
   if (!currentTab || operating.value || loading.value || !native) return false;
@@ -1207,10 +1251,6 @@ function openCommitMenu(event: MouseEvent, oid: string) {
             disabled,
             run: () => openCommitAction('pushTag', commit),
           },
-        ]
-      : []),
-    ...(hasRemote
-      ? [
           {
             label: '刪除遠端 Tag…',
             icon: Trash2,
@@ -1372,6 +1412,7 @@ function handleKeydown(e: KeyboardEvent) {
     !commitAction.value &&
     !syncBranchAction.value &&
     !deleteBranchAction.value &&
+    !syncResults.value &&
     !pathDialog.value &&
     !help.value
   ) {
@@ -1382,6 +1423,10 @@ function handleKeydown(e: KeyboardEvent) {
   if (e.target instanceof HTMLElement && e.target.closest('.terminal-panel')) return;
   if (ownershipIssue.value) {
     if (e.key === 'Escape' && !trusting.value && !adding.value) ownershipIssues.value.shift();
+    return;
+  }
+  if (syncResults.value) {
+    if (e.key === 'Escape') syncResults.value = null;
     return;
   }
   if (deleteBranchAction.value) {
@@ -1529,6 +1574,8 @@ onUnmounted(() => {
         :session="session"
         :query="projectSearch"
         :menu-path="projectMenu"
+        :sync="native ? syncAll : undefined"
+        @sync-all="() => void syncAllProjects()"
         @action="dispatch"
         @toggle-menu="projectMenu = projectMenu === $event ? null : $event"
         @dismiss="projectMenu = null"
@@ -2325,6 +2372,7 @@ onUnmounted(() => {
       :operate="operateStash"
       @close="stashOpen = false"
     />
+    <SyncAllDialog v-if="syncResults" :results="syncResults" @close="syncResults = null" />
     <DeleteBranchDialog
       v-if="deleteBranchAction && deleteBranchAction.path === tab?.path"
       :branch="deleteBranchAction.branch"

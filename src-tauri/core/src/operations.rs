@@ -8,6 +8,35 @@ use std::sync::Mutex;
 // Serialize writes, including requests from multiple application windows.
 pub(crate) static WRITES: Mutex<()> = Mutex::new(());
 
+/// Non-interactive git command with stall timeouts, for background network work.
+fn background_git(root: &std::path::Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(root)
+        .args([
+            "-c",
+            "credential.interactive=false",
+            "-c",
+            "http.lowSpeedLimit=1",
+            "-c",
+            "http.lowSpeedTime=30",
+        ])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "Never")
+        .env("GIT_EDITOR", "true")
+        .stdin(Stdio::null());
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+        command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=10");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    command
+}
+
 /// A non-interactive refresh used when opening a project.
 pub fn auto_fetch(path: &str) -> Result<()> {
     let _total = crate::perf::Span::new("fetch.total");
@@ -21,38 +50,164 @@ pub fn auto_fetch(path: &str) -> Result<()> {
     if repo.remotes()?.is_empty() {
         return Ok(());
     }
-    let mut command = Command::new("git");
-    command
-        .current_dir(root)
-        .args([
-            "-c",
-            "credential.interactive=false",
-            "-c",
-            "http.lowSpeedLimit=1",
-            "-c",
-            "http.lowSpeedTime=30",
-            "fetch",
-            "--all",
-            "--no-auto-maintenance",
-        ])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "Never")
-        .stdin(Stdio::null())
+    let status = background_git(root, &["fetch", "--all", "--no-auto-maintenance"])
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
-        command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=10");
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let status = command.status().context("無法啟動 Git。")?;
+        .stderr(Stdio::null())
+        .status()
+        .context("無法啟動 Git。")?;
     if !status.success() {
         bail!("請檢查網路與遠端認證，或手動執行 Fetch 查看錯誤。");
     }
     Ok(())
+}
+
+#[derive(Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SyncStatus {
+    /// Current branch was fast-forwarded.
+    Updated,
+    /// Fetched; current branch already contains its upstream.
+    UpToDate,
+    /// Fetched, but fast-forward is not possible or not safe.
+    FetchedOnly,
+    /// Nothing to sync (no remotes, bare repository).
+    Skipped,
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncOutcome {
+    pub status: SyncStatus,
+    pub branch: Option<String>,
+    pub message: String,
+}
+
+fn last_line(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// Fetch all remotes, then fast-forward the current branch when it is safe to do so.
+pub fn sync_project(path: &str) -> Result<SyncOutcome> {
+    let _guard = WRITES
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Git 操作鎖定失敗。"))?;
+    let repo = Repository::open(path).context("無法開啟 Git 儲存庫。")?;
+    let outcome = |status, branch: Option<&str>, message: String| SyncOutcome {
+        status,
+        branch: branch.map(str::to_owned),
+        message,
+    };
+    let Some(root) = repo.workdir() else {
+        return Ok(outcome(
+            SyncStatus::Skipped,
+            None,
+            "裸儲存庫不支援同步。".into(),
+        ));
+    };
+    if repo.remotes()?.is_empty() {
+        return Ok(outcome(SyncStatus::Skipped, None, "尚未設定遠端。".into()));
+    }
+    let fetched = background_git(root, &["fetch", "--all", "--no-auto-maintenance"])
+        .stdout(Stdio::null())
+        .output()
+        .context("無法啟動 Git。")?;
+    if !fetched.status.success() {
+        let detail = last_line(&fetched.stderr);
+        bail!(
+            "Fetch 失敗{}",
+            if detail.is_empty() {
+                "，請檢查網路與遠端認證。".to_owned()
+            } else {
+                format!("：{detail}")
+            }
+        );
+    }
+    let fetched_only = |branch: Option<&str>, reason: &str| {
+        Ok(outcome(
+            SyncStatus::FetchedOnly,
+            branch,
+            format!("已 Fetch，{reason}"),
+        ))
+    };
+    let Ok(head) = repo.head() else {
+        return fetched_only(None, "尚無 commit。");
+    };
+    if !head.is_branch() {
+        return fetched_only(None, "目前不在本機分支上。");
+    }
+    let name = head.shorthand().context("無法讀取目前分支。")?.to_owned();
+    let branch = Some(name.as_str());
+    let local = head.target().context("無法讀取目前分支。")?;
+    let Ok(upstream) = repo
+        .find_branch(&name, BranchType::Local)
+        .and_then(|b| b.upstream())
+    else {
+        return fetched_only(branch, "此分支尚未設定上游。");
+    };
+    let upstream_name = upstream.name().ok().flatten().unwrap_or("上游").to_owned();
+    let remote = upstream.get().target().context("無法讀取上游分支。")?;
+    if local == remote {
+        return Ok(outcome(SyncStatus::UpToDate, branch, "已是最新。".into()));
+    }
+    let (ahead, behind) = repo.graph_ahead_behind(local, remote)?;
+    if behind == 0 {
+        return Ok(outcome(
+            SyncStatus::UpToDate,
+            branch,
+            format!("本機領先 {upstream_name} {ahead} 個 commit。"),
+        ));
+    }
+    if ahead > 0 {
+        return fetched_only(
+            branch,
+            &format!("本機與 {upstream_name} 已分歧（領先 {ahead}、落後 {behind}），請手動處理。"),
+        );
+    }
+    if repo.state() != RepositoryState::Clean {
+        return fetched_only(
+            branch,
+            &format!("有進行中的 Git 操作，落後 {behind} 個 commit。"),
+        );
+    }
+    // Use git itself so user config (autocrlf, LFS filters) is honored.
+    let status = background_git(root, &["status", "--porcelain", "--untracked-files=no"])
+        .output()
+        .context("無法啟動 Git。")?;
+    if !status.status.success() {
+        return fetched_only(
+            branch,
+            &format!("無法讀取工作區狀態：{}", last_line(&status.stderr)),
+        );
+    }
+    if !String::from_utf8_lossy(&status.stdout).trim().is_empty() {
+        return fetched_only(branch, &format!("工作區有變更，落後 {behind} 個 commit。"));
+    }
+    // Untracked files that would be overwritten make git refuse the merge safely.
+    let merged = background_git(
+        root,
+        &["merge", "--ff-only", "--no-edit", &remote.to_string()],
+    )
+    .stdout(Stdio::null())
+    .output()
+    .context("無法啟動 Git。")?;
+    if !merged.status.success() {
+        let detail = last_line(&merged.stderr);
+        return fetched_only(branch, &format!("快轉失敗：{detail}"));
+    }
+    let current = Repository::open(path)?.head()?.target();
+    if current != Some(remote) {
+        return fetched_only(branch, "快轉後 HEAD 與上游不一致，請手動確認。");
+    }
+    Ok(outcome(
+        SyncStatus::Updated,
+        branch,
+        format!("已快轉 {behind} 個 commit。"),
+    ))
 }
 
 #[derive(Deserialize)]

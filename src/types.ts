@@ -235,3 +235,16 @@ export interface PatchSource {
   oldSource?: string | null;
   newSource?: string | null;
 }
+export type SyncStatus = 'updated' | 'upToDate' | 'fetchedOnly' | 'skipped';
+export interface SyncOutcome {
+  status: SyncStatus;
+  branch?: string | null;
+  message: string;
+}
+export interface ProjectSyncResult {
+  path: string;
+  name: string;
+  status: SyncStatus | 'failed';
+  branch?: string | null;
+  message: string;
+}

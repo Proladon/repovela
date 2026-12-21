@@ -16,6 +16,7 @@ import type {
   Project,
   RemoteTag,
   Snapshot,
+  SyncOutcome,
 } from './types';
 
 export const native = isTauri();
@@ -153,6 +154,10 @@ export const api = {
     call<RemoteTag[]>('read_remote_tags', { path, remote, oid }),
   openProject: (path: string) => call<Project>('open_project', { path }),
   autoFetch: (path: string) => call<void>('auto_fetch', { path }),
+  syncProject: (path: string) => {
+    if (!native) return Promise.reject(new Error('同步專案請使用桌面版。'));
+    return call<SyncOutcome>('sync_project', { path });
+  },
   repository: (path: string, includeRemotes: boolean, limit: number) =>
     call<Snapshot>('read_repository', { path, includeRemotes, limit }),
   commit: (path: string, oid: string) => call<CommitDetail>('read_commit', { path, oid }),

@@ -1,5 +1,7 @@
 use git2::Repository;
-use repovela_core::{git_operation, read_remote_tags, read_repository, GitRequest};
+use repovela_core::{
+    git_operation, read_remote_tags, read_repository, sync_project, GitRequest, SyncStatus,
+};
 use serde_json::json;
 use std::path::Path;
 
@@ -1303,4 +1305,96 @@ fn delete_branch_checks_reviewed_tips_and_optionally_deletes_origin() {
         json!({"operation":"deleteBranch", "branch":current, "expectedLocalOid":oid.to_string()})
     )
     .is_err());
+}
+
+fn git_cli(cwd: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .current_dir(cwd)
+        .args(["-c", "core.hooksPath=unused-test-hooks"])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} failed");
+}
+
+/// Returns (upstream working repo, local clone).
+fn sync_fixture(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let upstream = dir.join("upstream");
+    setup(&upstream);
+    write_save(&upstream, "file.txt", "base\n", "base");
+    let local = dir.join("local");
+    git_cli(
+        dir,
+        &[
+            "-c",
+            "core.autocrlf=false",
+            "clone",
+            "-q",
+            "--config",
+            "core.autocrlf=false",
+            upstream.to_str().unwrap(),
+            local.to_str().unwrap(),
+        ],
+    );
+    configure(&Repository::open(&local).unwrap());
+    (upstream, local)
+}
+
+#[test]
+fn sync_project_fast_forwards_clean_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream, local) = sync_fixture(dir.path());
+    let latest = write_save(&upstream, "file.txt", "latest\n", "latest");
+    let outcome = sync_project(local.to_str().unwrap()).unwrap();
+    assert_eq!(outcome.status, SyncStatus::Updated, "{}", outcome.message);
+    assert_eq!(head(&local), latest);
+    assert_eq!(
+        std::fs::read_to_string(local.join("file.txt")).unwrap(),
+        "latest\n"
+    );
+    let again = sync_project(local.to_str().unwrap()).unwrap();
+    assert_eq!(again.status, SyncStatus::UpToDate);
+}
+
+#[test]
+fn sync_project_only_fetches_when_worktree_is_dirty_or_diverged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream, local) = sync_fixture(dir.path());
+    let base = head(&local);
+    let latest = write_save(&upstream, "file.txt", "latest\n", "latest");
+    std::fs::write(local.join("file.txt"), "dirty\n").unwrap();
+    let outcome = sync_project(local.to_str().unwrap()).unwrap();
+    assert_eq!(outcome.status, SyncStatus::FetchedOnly);
+    assert_eq!(head(&local), base);
+    assert_eq!(
+        std::fs::read_to_string(local.join("file.txt")).unwrap(),
+        "dirty\n"
+    );
+    let repo = Repository::open(&local).unwrap();
+    let tracking = repo
+        .find_branch(
+            &format!("origin/{}", repo.head().unwrap().shorthand().unwrap()),
+            git2::BranchType::Remote,
+        )
+        .unwrap();
+    assert_eq!(tracking.get().target(), Some(latest));
+    write_save(&local, "other.txt", "mine\n", "local work");
+    let diverged = sync_project(local.to_str().unwrap()).unwrap();
+    assert_eq!(diverged.status, SyncStatus::FetchedOnly);
+    assert!(diverged.message.contains("分歧"), "{}", diverged.message);
+}
+
+#[test]
+fn sync_project_skips_without_remote_and_reports_missing_upstream() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    write_save(dir.path(), "file.txt", "base\n", "base");
+    let outcome = sync_project(dir.path().to_str().unwrap()).unwrap();
+    assert_eq!(outcome.status, SyncStatus::Skipped);
+
+    let (_, local) = sync_fixture(&dir.path().join("nested"));
+    git_cli(&local, &["switch", "-q", "-c", "no-upstream"]);
+    let outcome = sync_project(local.to_str().unwrap()).unwrap();
+    assert_eq!(outcome.status, SyncStatus::FetchedOnly);
+    assert_eq!(outcome.branch.as_deref(), Some("no-upstream"));
 }

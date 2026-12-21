@@ -140,6 +140,14 @@ async fn auto_fetch(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn sync_project(path: String) -> Result<repovela_core::SyncOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || repovela_core::sync_project(&path))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
 async fn read_remote_tags(
     path: String,
     remote: String,
@@ -254,6 +262,7 @@ pub fn run() {
             git_operation,
             read_remote_tags,
             auto_fetch,
+            sync_project,
             terminal::open_terminal,
             terminal::write_terminal,
             terminal::resize_terminal,

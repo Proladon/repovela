@@ -10,6 +10,7 @@ import {
   Pencil,
   Pin,
   Plus,
+  RefreshCw,
   Trash2,
   X,
 } from 'lucide-vue-next';
@@ -17,9 +18,16 @@ import ProjectItem from './ProjectItem.vue';
 import { useContextMenu } from './contextMenu';
 import type { Action, ProjectGroup, SavedProject, Session } from './session';
 
-const props = defineProps<{ session: Session; query: string; menuPath: string | null }>();
+const props = defineProps<{
+  session: Session;
+  query: string;
+  menuPath: string | null;
+  /** Sync progress; undefined hides the sync button (web build). */
+  sync?: { running: boolean; done: number; total: number };
+}>();
 const emit = defineEmits<{
   action: [action: Action];
+  syncAll: [];
   toggleMenu: [path: string];
   dismiss: [];
   rename: [project: SavedProject];
@@ -215,9 +223,26 @@ function startGroupDrag() {
   <div ref="root" class="project-library" :class="{ 'library-dragging': dragging }">
     <div class="library-heading">
       <span>專案庫</span>
-      <button class="icon-button" title="建立群組" aria-label="建立群組" @click="editGroup()">
-        <Plus :size="15" />
-      </button>
+      <span class="library-actions">
+        <button
+          v-if="sync"
+          class="icon-button"
+          :class="{ refreshing: sync.running, 'sync-running': sync.running }"
+          :title="
+            sync.running ? `同步中 ${sync.done}/${sync.total}` : '同步所有專案（Fetch 並快轉）'
+          "
+          :aria-label="sync.running ? `同步中 ${sync.done}/${sync.total}` : '同步所有專案'"
+          :disabled="sync.running || !session.projects.length"
+          @click="emit('syncAll')"
+        >
+          <RefreshCw :size="14" /><small v-if="sync.running"
+            >{{ sync.done }}/{{ sync.total }}</small
+          >
+        </button>
+        <button class="icon-button" title="建立群組" aria-label="建立群組" @click="editGroup()">
+          <Plus :size="15" />
+        </button>
+      </span>
     </div>
     <form
       v-if="editing"
@@ -359,6 +384,24 @@ function startGroupDrag() {
   color: #9298a8;
   font-size: 11px;
   padding: 3px 7px;
+  /* Keep library actions reachable while the project list scrolls. */
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #14161b;
+}
+.library-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.library-actions .sync-running {
+  width: auto;
+  padding: 0 6px;
+}
+.library-actions small {
+  margin-left: 4px;
+  font-size: 10px;
 }
 .project-group {
   border: 1px solid #2e303b;

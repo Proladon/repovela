@@ -15,6 +15,7 @@ const mocked = vi.hoisted(() => ({
   remoteTags: vi.fn(),
   confirm: vi.fn(),
   autoFetch: vi.fn(),
+  syncProject: vi.fn(),
   repository: vi.fn(),
   commit: vi.fn(),
   patch: vi.fn(),
@@ -42,6 +43,7 @@ vi.mock('./api', () => ({
     operate: mocked.operate,
     remoteTags: mocked.remoteTags,
     autoFetch: mocked.autoFetch,
+    syncProject: mocked.syncProject,
     repository: mocked.repository,
     commit: mocked.commit,
     patch: mocked.patch,
@@ -168,6 +170,39 @@ afterEach(() => {
 });
 
 describe('桌面分頁與瀏覽互動', () => {
+  it('一鍵依序同步所有專案，完成後顯示結果並重新讀取', async () => {
+    saveProjects();
+    let release!: () => void;
+    mocked.syncProject
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = () =>
+              resolve({ status: 'updated', branch: 'main', message: '已快轉 2 個 commit。' });
+          }),
+      )
+      .mockRejectedValueOnce('Fetch 失敗：無法連線');
+    render(App);
+    await screen.findByRole('heading', { name: '初始版本' });
+    const before = mocked.repository.mock.calls.filter(([path]) => path === '/a').length;
+    await fireEvent.click(screen.getByRole('button', { name: '同步所有專案' }));
+    expect(await screen.findByRole('button', { name: '同步中 0/2' })).toHaveProperty(
+      'disabled',
+      true,
+    );
+    expect(mocked.syncProject).toHaveBeenCalledTimes(1);
+    release();
+    const dialog = await screen.findByRole('dialog', { name: '同步結果' });
+    expect(mocked.syncProject.mock.calls).toEqual([['/a'], ['/b']]);
+    expect(within(dialog).getByText('已快轉 2 個 commit。')).toBeTruthy();
+    expect(within(dialog).getByText('Fetch 失敗：無法連線')).toBeTruthy();
+    expect(within(dialog).getByText(/失敗 1/)).toBeTruthy();
+    expect(mocked.repository.mock.calls.filter(([path]) => path === '/a').length).toBe(before + 1);
+    await fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: '同步結果' })).toBeNull();
+    expect(screen.getByRole('button', { name: '同步所有專案' })).toHaveProperty('disabled', false);
+  });
+
   it('工作區列置頂並可開啟工作區', async () => {
     saveProjects();
     mocked.repository.mockImplementation(async (path: string) => {
@@ -1808,22 +1843,27 @@ describe('桌面分頁與瀏覽互動', () => {
     );
   });
 
-  it('從實際遠端清單選擇並刪除只有遠端存在的 Tag', async () => {
+  it('有 Tag 的 commit 可從實際遠端清單選擇刪除目標', async () => {
     saveProjects();
-    mocked.repository.mockImplementation(async (path: string) => ({
-      ...snapshot(path),
-      remotes: [{ name: 'origin', url: 'https://example.com/a.git' }],
-    }));
+    mocked.repository.mockImplementation(async (path: string) => {
+      const data = snapshot(path);
+      data.remotes = [{ name: 'origin', url: 'https://example.com/a.git' }];
+      data.rows[0].tags = ['v1.0.0'];
+      return data;
+    });
     const tag = { name: 'release/中文版', oid: 'c'.repeat(40) };
     mocked.remoteTags.mockResolvedValueOnce([tag]);
     render(App);
     await screen.findByRole('heading', { name: '初始版本' });
     await fireEvent.contextMenu(document.getElementById(`commit-${commits[1].oid}`)!);
     expect(screen.queryByRole('menuitem', { name: '刪除本機 Tag…' })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: '刪除遠端 Tag…' })).toBeNull();
+    expect(mocked.remoteTags).not.toHaveBeenCalled();
+    await fireEvent.contextMenu(document.getElementById(`commit-${commits[0].oid}`)!);
     await fireEvent.click(screen.getByRole('menuitem', { name: '刪除遠端 Tag…' }));
     const dialog = screen.getByRole('dialog', { name: '刪除遠端 Tag' });
     await within(dialog).findByRole('option', { name: tag.name });
-    expect(mocked.remoteTags).toHaveBeenCalledWith('/a', 'origin', commits[1].oid);
+    expect(mocked.remoteTags).toHaveBeenCalledWith('/a', 'origin', commits[0].oid);
     expect(mocked.operate).not.toHaveBeenCalled();
     await fireEvent.click(within(dialog).getByRole('button', { name: '執行 刪除遠端 Tag' }));
     expect(mocked.operate).toHaveBeenCalledWith(
@@ -1832,7 +1872,7 @@ describe('桌面分頁與瀏覽互動', () => {
         operation: 'deleteRemoteTag',
         remote: 'origin',
         tag: tag.name,
-        oid: commits[1].oid,
+        oid: commits[0].oid,
         expectedRemoteOid: tag.oid,
       }),
     );
