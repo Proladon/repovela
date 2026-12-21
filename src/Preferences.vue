@@ -102,7 +102,11 @@ onMounted(async () => {
       </header>
       <div class="preferences-scroll">
         <div class="preferences-content">
-          <UpdateSettings :updater="updater" />
+          <UpdateSettings
+            :updater="updater"
+            :auto-check="model.autoCheckUpdates"
+            @update:auto-check="update({ autoCheckUpdates: $event })"
+          />
           <section class="preferences-section" aria-labelledby="preferences-toast">
             <h2 id="preferences-toast">通知訊息</h2>
             <label class="preference-row">

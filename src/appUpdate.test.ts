@@ -50,7 +50,7 @@ function setup() {
     defineComponent({
       setup() {
         updater = useAppUpdate(() => !blocked.value);
-        return () => (open.value ? h(UpdateSettings, { updater }) : null);
+        return () => (open.value ? h(UpdateSettings, { updater, autoCheck: false }) : null);
       },
     }),
   );
@@ -76,6 +76,24 @@ describe('版本與更新', () => {
     await screen.findByText('目前已是最新版本。');
     expect(mocks.check).toHaveBeenCalledWith({ timeout: 30_000 });
     expect(screen.queryByRole('button', { name: '下載更新' })).toBeNull();
+  });
+
+  it('自動檢查更新選項反映設定並回傳切換結果', async () => {
+    const onToggle = vi.fn();
+    render(
+      defineComponent({
+        setup() {
+          const updater = useAppUpdate();
+          return () =>
+            h(UpdateSettings, { updater, autoCheck: true, 'onUpdate:autoCheck': onToggle });
+        },
+      }),
+    );
+    const box = screen.getByRole('checkbox', { name: /自動檢查更新/ }) as HTMLInputElement;
+    expect(box.checked).toBe(true);
+    await fireEvent.click(box);
+    expect(onToggle).toHaveBeenCalledWith(false);
+    expect(screen.queryByRole('status')).toBeNull();
   });
 
   it('檢查失敗可重試，檢查期間阻止重複請求', async () => {

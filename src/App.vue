@@ -587,6 +587,29 @@ watch(
   },
   { immediate: true },
 );
+const UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
+let updateCheckTimer: ReturnType<typeof setInterval> | undefined;
+watch(
+  () => preferences.value.autoCheckUpdates,
+  (enabled) => {
+    clearInterval(updateCheckTimer);
+    updateCheckTimer = undefined;
+    if (!enabled || !native) return;
+    void updater.checkForUpdates();
+    updateCheckTimer = setInterval(() => void updater.checkForUpdates(), UPDATE_CHECK_INTERVAL);
+  },
+  { immediate: true },
+);
+let notifiedUpdate = '';
+watch(
+  () => updater.state.phase === 'available' && updater.state.latestVersion,
+  (version) => {
+    if (!version || version === notifiedUpdate || settingsOpen.value) return;
+    notifiedUpdate = version;
+    showToast(`有新版本 v${version}，可在偏好設定下載更新。`, 'info', 'auto');
+  },
+);
+onUnmounted(() => clearInterval(updateCheckTimer));
 function openPreferences() {
   help.value = false;
   pathDialog.value = false;

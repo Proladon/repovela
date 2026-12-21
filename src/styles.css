@@ -1797,6 +1797,16 @@ pre {
 .update-settings .soft-button {
   justify-self: end;
 }
+.update-version small {
+  color: var(--muted);
+  font-size: calc(11px * var(--font-scale, 1));
+}
+.update-version b {
+  display: block;
+  font-size: calc(20px * var(--font-scale, 1));
+  font-weight: 600;
+  line-height: 1.3;
+}
 .update-status {
   color: var(--muted);
   line-height: 1.6;

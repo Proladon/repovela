@@ -28,6 +28,7 @@ export interface Preferences {
   changesListWidth: number | null;
   toastPosition: ToastPosition;
   toastDuration: number;
+  autoCheckUpdates: boolean;
 }
 
 export const PREFERENCES_KEY = 'repovela-preferences-v1';
@@ -51,6 +52,7 @@ export const defaultPreferences: Preferences = {
   changesListWidth: null,
   toastPosition: 'bottom-right',
   toastDuration: 5,
+  autoCheckUpdates: true,
 };
 
 export function restorePreferences(raw: string | null): Preferences {
@@ -68,6 +70,7 @@ export function restorePreferences(raw: string | null): Preferences {
       'use24HourTime',
       'showColumnDividers',
       'defaultRemotes',
+      'autoCheckUpdates',
     ] as const) {
       if (typeof data[key] === 'boolean') result[key] = data[key];
     }

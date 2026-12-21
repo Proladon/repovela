@@ -5,10 +5,10 @@ import { native } from './api';
 import MarkdownContent from './MarkdownContent.vue';
 import type { AppUpdate } from './appUpdate';
 
-const props = defineProps<{ updater: AppUpdate }>();
+const props = defineProps<{ updater: AppUpdate; autoCheck: boolean }>();
+const emit = defineEmits<{ 'update:autoCheck': [value: boolean] }>();
 const status = computed(() => {
   const { phase, latestVersion } = props.updater.state;
-  if (!native) return '檢查與安裝更新請使用桌面版。';
   switch (phase) {
     case 'checking':
       return '正在檢查更新…';
@@ -25,7 +25,7 @@ const status = computed(() => {
     case 'installed':
       return '更新已安裝，請重新啟動。';
     default:
-      return '手動檢查是否有新版本。';
+      return '';
   }
 });
 function formatBytes(bytes: number) {
@@ -34,14 +34,10 @@ function formatBytes(bytes: number) {
 </script>
 
 <template>
-  <section class="preferences-section update-settings" aria-labelledby="preferences-updates">
-    <h2 id="preferences-updates">版本與更新</h2>
-    <div class="preference-row">
-      <span
-        ><strong>Repovela</strong
-        ><small
-          >目前版本 <b>v{{ updater.state.version }}</b></small
-        ></span
+  <section class="preferences-section update-settings" aria-label="版本與更新">
+    <div class="preference-row update-version-row">
+      <span class="update-version"
+        ><small>目前版本</small><b>v{{ updater.state.version }}</b></span
       >
       <button
         class="soft-button"
@@ -53,10 +49,17 @@ function formatBytes(bytes: number) {
         <RefreshCw :size="14" />{{ updater.state.phase === 'checking' ? '檢查中…' : '檢查更新' }}
       </button>
     </div>
+    <label class="preference-row"
+      ><span><strong>自動檢查更新</strong><small>啟動時與每 6 小時檢查一次。</small></span
+      ><input
+        type="checkbox"
+        :checked="autoCheck"
+        @change="emit('update:autoCheck', ($event.target as HTMLInputElement).checked)"
+    /></label>
     <p v-if="updater.state.versionError" class="preferences-note">
       {{ updater.state.versionError }}
     </p>
-    <p class="update-status" role="status" aria-live="polite">{{ status }}</p>
+    <p v-if="status" class="update-status" role="status" aria-live="polite">{{ status }}</p>
     <p v-if="updater.state.error" class="update-error" role="alert">{{ updater.state.error }}</p>
     <div v-if="updater.state.phase === 'downloading'" class="update-progress">
       <progress aria-label="更新下載進度" :value="updater.progress.value" max="100" />
