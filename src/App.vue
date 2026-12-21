@@ -19,6 +19,7 @@ import {
   ExternalLink,
   FolderGit2,
   FolderOpen,
+  FolderPlus,
   GitBranch,
   GitBranchPlus,
   GitCommitHorizontal,
@@ -43,7 +44,16 @@ import {
   SquareX,
   X,
 } from 'lucide-vue-next';
-import { api, chooseProjects, demo, native, openProjectFolder, openRepositoryWebsite } from './api';
+import {
+  api,
+  chooseProjects,
+  demo,
+  listenProjectDrops,
+  native,
+  openProjectFolder,
+  openRepositoryWebsite,
+  type ProjectDropEvent,
+} from './api';
 import { repositoryWebLinks } from './repositoryUrl';
 import Detail from './Detail.vue';
 import MarkdownContent from './MarkdownContent.vue';
@@ -58,6 +68,7 @@ import SyncAllDialog from './SyncAllDialog.vue';
 import StashDialog from './StashDialog.vue';
 import ChangeRequestsPage from './ChangeRequestsPage.vue';
 import TrustProjectDialog from './TrustProjectDialog.vue';
+import ImportProjectsDialog from './ImportProjectsDialog.vue';
 import { provideContextMenu, type MenuItem } from './contextMenu';
 import ColumnHeading from './ColumnHeading.vue';
 import PreferencesDialog from './Preferences.vue';
@@ -68,7 +79,7 @@ import { defaultPreferences, fontStack, PREFERENCES_KEY, restorePreferences } fr
 import { graphColor, selectedGraphLine, withWorktree, type GraphGlowRow } from './graph';
 import Graph from './Graph.vue';
 import ProjectLibrary from './ProjectLibrary.vue';
-import { emptySession, restoreSession, sessionReducer, STORAGE_KEY } from './session';
+import { emptySession, pathKey, restoreSession, sessionReducer, STORAGE_KEY } from './session';
 import type { Action, Tab } from './session';
 import type {
   Branch,
@@ -76,6 +87,7 @@ import type {
   CommitOperation,
   GitRequest,
   OwnershipIssue,
+  Project,
   ProjectSyncResult,
   Row,
   Snapshot,
@@ -85,6 +97,8 @@ const contextMenu = provideContextMenu();
 const ownershipIssues = ref<OwnershipIssue[]>([]);
 const ownershipIssue = computed(() => ownershipIssues.value[0]);
 const trusting = ref(false);
+const importCandidates = shallowRef<Project[] | null>(null);
+const dropActive = ref(false);
 const gitActions = ref<InstanceType<typeof GitActions> | null>(null);
 const stashOpen = ref(false);
 const requestPaths = ref<string[]>([]);
@@ -1331,16 +1345,21 @@ function loadMore() {
   )
     updateTab({ limit: Math.min(tab.value.limit + 500, 5000) });
 }
-async function addPaths(paths: string[]) {
+// Ownership issues from bulk imports stay in the background once trusted.
+const backgroundTrust = new Set<string>();
+async function addPaths(paths: string[], background = false) {
   adding.value = true;
   const errors: string[] = [];
+  let added = 0;
   for (const path of paths) {
     try {
-      dispatch({ type: 'add', project: await api.openProject(path.trim()) });
+      dispatch({ type: 'add', project: await api.openProject(path.trim()), background });
+      added++;
     } catch (e) {
       if (isOwnershipIssue(e)) {
         if (!ownershipIssues.value.some((issue) => issue.path === e.path))
           ownershipIssues.value.push(e);
+        if (background) backgroundTrust.add(pathKey(e.path));
         pathDialog.value = false;
         contextMenu.close();
       } else errors.push(`${path}：${String(e)}`);
@@ -1351,6 +1370,67 @@ async function addPaths(paths: string[]) {
   else {
     pathDialog.value = false;
     inputPath.value = '';
+  }
+  return added;
+}
+// Folders that are not repositories are scanned so a parent folder imports every repo below it.
+async function importPaths(paths: string[]) {
+  if (adding.value) return;
+  if (!native) return addPaths(paths);
+  adding.value = true;
+  const direct: string[] = [];
+  const found = new Map<string, Project>();
+  for (const path of paths) {
+    try {
+      const scan = await api.scanProjects(path.trim());
+      if (scan.repository || !scan.projects.length) direct.push(path);
+      else for (const project of scan.projects) found.set(pathKey(project.path), project);
+    } catch {
+      direct.push(path); // Opening reports a clearer error, or finds an enclosing repo.
+    }
+  }
+  adding.value = false;
+  if (direct.length) await addPaths(direct);
+  if (!found.size) return;
+  const existing = new Set(session.value.projects.map((p) => pathKey(p.path)));
+  const projects = [...found.values()];
+  if (projects.every((p) => existing.has(pathKey(p.path))))
+    notifyInfo(`找到的 ${projects.length} 個 Git 專案都已在清單中。`);
+  else importCandidates.value = projects;
+}
+const existingProjectPaths = computed(() => {
+  const keys = new Map(session.value.projects.map((p) => [pathKey(p.path), p.path]));
+  return (importCandidates.value ?? []).filter((p) => keys.has(pathKey(p.path))).map((p) => p.path);
+});
+async function confirmImport(paths: string[]) {
+  const added = await addPaths(paths, true);
+  importCandidates.value = null;
+  if (added) notifySuccess(`已匯入 ${added} 個 Git 專案。`);
+}
+function canAcceptDrop() {
+  return !(
+    adding.value ||
+    trusting.value ||
+    importCandidates.value ||
+    ownershipIssue.value ||
+    settingsOpen.value ||
+    commitAction.value ||
+    syncBranchAction.value ||
+    deleteBranchAction.value ||
+    stashOpen.value ||
+    syncResults.value ||
+    pathDialog.value ||
+    rename.value ||
+    help.value
+  );
+}
+function handleProjectDrop(event: ProjectDropEvent) {
+  if (event.type === 'enter') dropActive.value = canAcceptDrop();
+  else if (event.type === 'leave') dropActive.value = false;
+  else {
+    const accept = dropActive.value && canAcceptDrop();
+    dropActive.value = false;
+    if (accept && event.paths.length) void importPaths(event.paths);
   }
 }
 function isOwnershipIssue(error: unknown): error is OwnershipIssue {
@@ -1371,7 +1451,8 @@ async function trustProject() {
   trusting.value = true;
   try {
     const project = await api.trustProject(issue.path);
-    dispatch({ type: 'add', project });
+    const background = backgroundTrust.delete(pathKey(issue.path));
+    dispatch({ type: 'add', project, background });
     ownershipIssues.value.shift();
     inputPath.value = '';
     notifySuccess(`${project.name}：已信任並加入專案。`);
@@ -1393,7 +1474,7 @@ async function addProject() {
   }
   try {
     const paths = await chooseProjects();
-    if (paths.length) await addPaths(paths);
+    if (paths.length) await importPaths(paths);
   } catch (e) {
     notifyError(String(e));
   }
@@ -1413,6 +1494,7 @@ function handleKeydown(e: KeyboardEvent) {
     !syncBranchAction.value &&
     !deleteBranchAction.value &&
     !syncResults.value &&
+    !importCandidates.value &&
     !pathDialog.value &&
     !help.value
   ) {
@@ -1427,6 +1509,10 @@ function handleKeydown(e: KeyboardEvent) {
   }
   if (syncResults.value) {
     if (e.key === 'Escape') syncResults.value = null;
+    return;
+  }
+  if (importCandidates.value) {
+    if (e.key === 'Escape' && !adding.value) importCandidates.value = null;
     return;
   }
   if (deleteBranchAction.value) {
@@ -1528,12 +1614,20 @@ function handleKeydown(e: KeyboardEvent) {
     }
   }
 }
+let unlistenDrops: (() => void) | undefined;
 onMounted(() => {
   window.addEventListener('keydown', handleKeydown);
   window.addEventListener('resize', updateViewportWidth);
+  void listenProjectDrops(handleProjectDrop)
+    .then((unlisten) => {
+      if (disposed) unlisten();
+      else unlistenDrops = unlisten;
+    })
+    .catch((error) => notifyError(`無法啟用拖曳加入專案：${String(error)}`));
 });
 onUnmounted(() => {
   disposed = true;
+  unlistenDrops?.();
 
   clearTimeout(branchClickTimer);
   window.removeEventListener('keydown', handleKeydown);
@@ -2343,6 +2437,21 @@ onUnmounted(() => {
       </div></template
     >
     <ContextMenu />
+    <ImportProjectsDialog
+      v-if="importCandidates"
+      :projects="importCandidates"
+      :existing="existingProjectPaths"
+      :busy="adding || trusting"
+      @cancel="importCandidates = null"
+      @confirm="confirmImport"
+    />
+    <div v-if="dropActive" class="project-drop-overlay" aria-hidden="true">
+      <div>
+        <FolderPlus :size="34" />
+        <strong>放開以加入專案</strong>
+        <span>可拖曳專案資料夾，或包含多個 repo 的父層資料夾</span>
+      </div>
+    </div>
     <TrustProjectDialog
       v-if="ownershipIssue"
       :key="ownershipIssue.path"

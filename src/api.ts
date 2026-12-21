@@ -1,4 +1,5 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import type {
@@ -14,6 +15,7 @@ import type {
   PatchSource,
   GitRequest,
   Project,
+  ProjectScan,
   RemoteTag,
   Snapshot,
   SyncOutcome,
@@ -52,6 +54,7 @@ async function call<T>(command: string, args: Record<string, unknown>): Promise<
       throw new Error('展示模式請使用 demo://keifu 或 demo://另一個專案；本機專案請使用桌面版。');
     return { path: args.path, name: String(args.path).split('//')[1] } as T;
   }
+  if (command === 'scan_projects') return { repository: true, projects: [] } as T;
   if (command === 'read_repository') {
     const snapshot = structuredClone(data.snapshot);
     snapshot.remotes = [{ name: 'origin', url: 'https://github.com/trasta298/keifu.git' }];
@@ -92,6 +95,20 @@ async function call<T>(command: string, args: Record<string, unknown>): Promise<
 export async function chooseProjects(): Promise<string[]> {
   const selected = await open({ directory: true, multiple: true, title: '加入 Git 專案' });
   return selected ? (Array.isArray(selected) ? selected : [selected]) : [];
+}
+
+export type ProjectDropEvent =
+  { type: 'enter' } | { type: 'leave' } | { type: 'drop'; paths: string[] };
+/** Listens for folders dragged onto the window from the OS. */
+export async function listenProjectDrops(
+  handler: (event: ProjectDropEvent) => void,
+): Promise<() => void> {
+  if (!native) return () => {};
+  return getCurrentWebview().onDragDropEvent(({ payload }) => {
+    if (payload.type === 'drop') handler({ type: 'drop', paths: payload.paths });
+    else if (payload.type === 'enter') handler({ type: 'enter' });
+    else if (payload.type === 'leave') handler({ type: 'leave' });
+  });
 }
 
 export const api = {
@@ -153,6 +170,7 @@ export const api = {
   remoteTags: (path: string, remote: string, oid: string) =>
     call<RemoteTag[]>('read_remote_tags', { path, remote, oid }),
   openProject: (path: string) => call<Project>('open_project', { path }),
+  scanProjects: (path: string) => call<ProjectScan>('scan_projects', { path }),
   autoFetch: (path: string) => call<void>('auto_fetch', { path }),
   syncProject: (path: string) => {
     if (!native) return Promise.reject(new Error('同步專案請使用桌面版。'));

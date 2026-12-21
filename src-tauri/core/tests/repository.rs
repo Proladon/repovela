@@ -1,5 +1,7 @@
 use git2::{Repository, Signature};
-use repovela_core::{auto_fetch, open_project, read_commit, read_patch, read_repository};
+use repovela_core::{
+    auto_fetch, open_project, read_commit, read_patch, read_repository, scan_projects,
+};
 use std::path::Path;
 
 fn commit(repo: &Repository, message: &str) -> git2::Oid {
@@ -343,4 +345,33 @@ fn merged_branch_graph_keeps_both_parents_and_diff_uses_first_parent() {
     );
     assert_eq!(detail.files.len(), 1);
     assert_eq!(detail.files[0].path, "feature.txt");
+}
+
+#[test]
+fn scans_parent_folder_for_repository_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    Repository::init(root.join("beta")).unwrap();
+    Repository::init(root.join("group").join("alpha")).unwrap();
+    // Nested repositories, hidden folders and dependencies are not imported.
+    Repository::init(root.join("beta").join("inner")).unwrap();
+    Repository::init(root.join("node_modules").join("dep")).unwrap();
+    Repository::init(root.join(".cache").join("hidden")).unwrap();
+    std::fs::create_dir_all(root.join("plain").join("folder")).unwrap();
+    // Worktrees and submodules use a `.git` file.
+    std::fs::create_dir(root.join("linked")).unwrap();
+    std::fs::write(root.join("linked").join(".git"), "gitdir: elsewhere").unwrap();
+
+    let scan = scan_projects(root.to_str().unwrap()).unwrap();
+    assert!(!scan.repository);
+    let names: Vec<_> = scan.projects.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["beta", "alpha", "linked"]);
+    let beta = open_project(root.join("beta").to_str().unwrap()).unwrap();
+    assert_eq!(scan.projects[0].path, beta.path);
+
+    let direct = scan_projects(root.join("beta").to_str().unwrap()).unwrap();
+    assert!(direct.repository);
+    assert!(direct.projects.is_empty());
+    let empty = scan_projects(root.join("plain").to_str().unwrap()).unwrap();
+    assert!(!empty.repository && empty.projects.is_empty());
 }

@@ -2118,3 +2118,36 @@ pre {
     transition: none !important;
   }
 }
+
+.project-drop-overlay {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: #0009;
+  backdrop-filter: blur(3px);
+  pointer-events: none;
+  z-index: 90;
+}
+.project-drop-overlay > div {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: min(520px, 100%);
+  padding: 42px 24px;
+  border: 2px dashed var(--accent);
+  border-radius: 14px;
+  color: var(--accent);
+  text-align: center;
+}
+.project-drop-overlay strong {
+  font-size: calc(17px * var(--font-scale, 1));
+  font-weight: 550;
+}
+.project-drop-overlay span {
+  color: #9298a8;
+  font-size: calc(11px * var(--font-scale, 1));
+}

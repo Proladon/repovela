@@ -2,6 +2,11 @@ export interface Project {
   path: string;
   name: string;
 }
+export interface ProjectScan {
+  /** The selected folder is itself a repository root. */
+  repository: boolean;
+  projects: Project[];
+}
 export interface Remote {
   name: string;
   url: string;

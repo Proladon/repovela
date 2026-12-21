@@ -37,7 +37,7 @@ export function pathKey(path: string) {
 }
 
 export type Action =
-  | { type: 'add'; project: Project }
+  | { type: 'add'; project: Project; background?: boolean }
   | { type: 'open' | 'activate' | 'close' | 'remove' | 'pin'; path: string }
   | { type: 'rename'; path: string; name: string }
   | { type: 'reorder'; paths: string[] }
@@ -173,10 +173,13 @@ export function sessionReducer(state: Session, action: Action): Session {
       projects.splice(index, 0, moved);
       return { ...state, projects };
     }
-    case 'add':
-      return open(
-        existing ? state.projects : [...state.projects, { ...action.project, pinned: false }],
-      );
+    case 'add': {
+      const projects = existing
+        ? state.projects
+        : [...state.projects, { ...action.project, pinned: false }];
+      // Bulk imports only fill the library instead of opening a tab per project.
+      return action.background ? { ...state, projects } : open(projects);
+    }
     case 'open':
       return existing ? open() : state;
     case 'activate':

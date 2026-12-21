@@ -10,6 +10,7 @@ pub use request_branches::{read_request_branches, RequestBranches};
 pub mod git;
 pub mod graph;
 mod operations;
+mod scan;
 mod stash;
 mod trust;
 pub use change_requests::{read_change_requests, ChangeRequestPage, Forge, RequestState};
@@ -17,6 +18,7 @@ pub use operations::{
     auto_fetch, git_operation, read_remote_tags, sync_project, GitOperation, GitRequest, RemoteTag,
     SyncOutcome, SyncStatus,
 };
+pub use scan::{scan_projects, ProjectScan};
 pub use stash::StashEntry;
 pub use trust::{open_project_for_ui, trust_project, ProjectOpenError};
 

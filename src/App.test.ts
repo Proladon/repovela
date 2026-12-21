@@ -21,6 +21,8 @@ const mocked = vi.hoisted(() => ({
   patch: vi.fn(),
   choose: vi.fn(),
   open: vi.fn(),
+  scan: vi.fn(),
+  listenDrops: vi.fn(),
   trust: vi.fn(),
   fonts: vi.fn(),
   website: vi.fn(),
@@ -36,6 +38,7 @@ vi.mock('./api', () => ({
   native: true,
   demo: false,
   chooseProjects: mocked.choose,
+  listenProjectDrops: mocked.listenDrops,
   listSystemFonts: mocked.fonts,
   openRepositoryWebsite: mocked.website,
   openProjectFolder: mocked.folder,
@@ -48,6 +51,7 @@ vi.mock('./api', () => ({
     commit: mocked.commit,
     patch: mocked.patch,
     openProject: mocked.open,
+    scanProjects: mocked.scan,
     trustProject: mocked.trust,
     changeRequests: mocked.requests,
     requestDetail: mocked.requestDetail,
@@ -161,6 +165,8 @@ beforeEach(() => {
   }));
   mocked.trust.mockImplementation(async (path: string) => ({ path, name: '信任專案' }));
   mocked.choose.mockResolvedValue(['/a', '/b']);
+  mocked.scan.mockResolvedValue({ repository: true, projects: [] });
+  mocked.listenDrops.mockResolvedValue(() => {});
   Element.prototype.scrollIntoView = vi.fn();
 });
 afterEach(() => {
@@ -2698,6 +2704,80 @@ describe('桌面分頁與瀏覽互動', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('選擇父層資料夾會列出所有 repo，可取消勾選後一次匯入且不開啟分頁', async () => {
+    saveProjects();
+    mocked.choose.mockResolvedValue(['/repos']);
+    mocked.scan.mockResolvedValue({
+      repository: false,
+      projects: [
+        { path: '/a', name: '專案 A' },
+        { path: '/repos/c', name: 'c' },
+        { path: '/repos/d', name: 'd' },
+        { path: '/repos/e', name: 'e' },
+      ],
+    });
+    mocked.open.mockImplementation(async (path: string) => ({ path, name: path.slice(7) }));
+    render(App);
+    await screen.findByRole('heading', { name: '初始版本' });
+    await fireEvent.click(screen.getByRole('button', { name: /加入專案 Ctrl O/ }));
+    const dialog = await screen.findByRole('dialog', { name: '匯入 Git 專案' });
+    expect(mocked.scan).toHaveBeenCalledWith('/repos');
+    const added = within(dialog).getByRole('checkbox', { name: '專案 A' }) as HTMLInputElement;
+    expect(added.disabled).toBe(true);
+    for (const name of ['c', 'd', 'e'])
+      expect((within(dialog).getByRole('checkbox', { name }) as HTMLInputElement).checked).toBe(
+        true,
+      );
+    await fireEvent.click(within(dialog).getByRole('checkbox', { name: 'd' }));
+    await fireEvent.click(within(dialog).getByRole('button', { name: '匯入 2 個專案' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(mocked.open.mock.calls.map(([path]) => path)).toEqual(['/repos/c', '/repos/e']);
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY)!);
+    expect(saved.projects.map((p: { path: string }) => p.path)).toEqual([
+      '/a',
+      '/b',
+      '/repos/c',
+      '/repos/e',
+    ]);
+    expect(saved.tabs).toHaveLength(2);
+    expect(saved.active).toBe('/a');
+  });
+
+  it('拖曳資料夾到視窗會掃描並匯入，全選可切換', async () => {
+    saveProjects();
+    let drop!: (event: { type: string; paths?: string[] }) => void;
+    mocked.listenDrops.mockImplementation(async (handler: typeof drop) => {
+      drop = handler;
+      return () => {};
+    });
+    mocked.scan.mockResolvedValue({
+      repository: false,
+      projects: [
+        { path: '/repos/c', name: 'c' },
+        { path: '/repos/d', name: 'd' },
+      ],
+    });
+    render(App);
+    await screen.findByRole('heading', { name: '初始版本' });
+    await waitFor(() => expect(drop).toBeTypeOf('function'));
+    drop({ type: 'enter' });
+    await flushPromises();
+    expect(document.querySelector('.project-drop-overlay')).not.toBeNull();
+    drop({ type: 'drop', paths: ['/repos'] });
+    const dialog = await screen.findByRole('dialog', { name: '匯入 Git 專案' });
+    expect(document.querySelector('.project-drop-overlay')).toBeNull();
+    const all = within(dialog).getByRole('checkbox', { name: '全選' });
+    await fireEvent.click(all);
+    expect(
+      (within(dialog).getByRole('button', { name: '匯入 0 個專案' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    await fireEvent.click(all);
+    await fireEvent.click(within(dialog).getByRole('button', { name: '匯入 2 個專案' }));
+    await waitFor(() => expect(mocked.open).toHaveBeenCalledTimes(2));
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it('取消資料夾選擇器不會新增專案或變更目前分頁', async () => {
